@@ -1,0 +1,1595 @@
+--by 程子乐-3277202938
+--免费开源脚本 圈钱没母
+local oldHandle = nil
+if type(getgenv) == "function" then
+    oldHandle = getgenv().TossEggAssistant
+end
+if type(oldHandle) == "table" and type(oldHandle.destroy) == "function" then
+    pcall(oldHandle.destroy)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local localPlayer = Players.LocalPlayer
+local unpackArg = table.unpack or unpack
+
+local cfg = {
+    autoToss = false,
+    autoBest = false,
+    autoLucky = true,
+    autoBench = false,
+    autoBoost = true,
+    autoLuckyTicket = false,
+    autoAfk = true,
+}
+
+local VirtualUser = nil
+local virtualUserOk, virtualUser = pcall(function()
+    return game:GetService("VirtualUser")
+end)
+if virtualUserOk then
+    VirtualUser = virtualUser
+end
+local antiIdleAvailable = VirtualUser ~= nil
+
+local function antiIdlePulse()
+    if not cfg.autoAfk or not VirtualUser then
+        return
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+    end)
+    local clicked = pcall(function()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+    if not clicked then
+        pcall(function()
+            VirtualUser:ClickButton1(Vector2.new(0, 0))
+        end)
+    end
+end
+
+pcall(function()
+    localPlayer.Idled:Connect(function()
+        antiIdlePulse()
+    end)
+end)
+
+local api = {}
+local alive = true
+local Act = nil
+local Config = nil
+local modules = {}
+local bundle = nil
+local originalAutoPerfect = nil
+local throwArmedAt = 0
+local benchMissing = false
+local lastBubbleId = 0
+local lastX2LuckScanAt = 0
+local lastTossActiveAt = 0
+local bubbleClickAt = setmetatable({}, { __mode = "k" })
+local ticketRun = nil
+local ticketSeenRun = nil
+local ticketPressAt = 0
+local ticketStopAt = 0
+local lastUnbenchAt = 0
+local lastAdClickAt = 0
+local instancesScanDone = false
+local hookInstalled = false
+local oldNameCall = nil
+local dragging = false
+local dragStart = nil
+local startPos = nil
+local floatDragging = false
+local floatDragStart = nil
+local floatStartPos = nil
+local floatMoved = false
+local floatSuppressClickUntil = 0
+
+local function safeRequire(inst)
+    if not inst or not inst:IsA("ModuleScript") then
+        return nil
+    end
+    local ok, result = pcall(require, inst)
+    if ok and type(result) == "table" then
+        return result
+    end
+    return nil
+end
+
+local function findBundleIn(root)
+    if not root then
+        return nil
+    end
+    local ok, list = pcall(function()
+        return root:GetDescendants()
+    end)
+    if not ok or not list then
+        return nil
+    end
+    for _, obj in ipairs(list) do
+        if obj:IsA("ModuleScript") and obj.Name == "Toss" then
+            local parent = obj.Parent
+            if parent and parent:FindFirstChild("State") and parent:FindFirstChild("ThrowMeter") then
+                return parent
+            end
+        end
+    end
+    return nil
+end
+
+local function findBundle()
+    local playerScripts = localPlayer:FindFirstChild("PlayerScripts")
+    if playerScripts then
+        local found = findBundleIn(playerScripts)
+        if found then
+            return found
+        end
+    end
+    local found = findBundleIn(localPlayer)
+    if found then
+        return found
+    end
+    if not instancesScanDone and type(getinstances) == "function" then
+        instancesScanDone = true
+        local ok, all = pcall(getinstances)
+        if ok and type(all) == "table" then
+            for _, obj in ipairs(all) do
+                if obj:IsA("ModuleScript") and obj.Name == "Toss" then
+                    local parent = obj.Parent
+                    if parent and parent:FindFirstChild("State") and parent:FindFirstChild("ThrowMeter") then
+                        return parent
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function loadModules()
+    if type(modules.State) == "table" and type(modules.Toss) == "table" and type(modules.ThrowMeter) == "table" then
+        return true
+    end
+    if not bundle then
+        bundle = findBundle()
+    end
+    if not bundle then
+        return false
+    end
+    if type(modules.State) ~= "table" then
+        modules.State = safeRequire(bundle:FindFirstChild("State"))
+        if type(modules.State) == "table" and originalAutoPerfect == nil then
+            originalAutoPerfect = modules.State.autoPerfect
+        end
+    end
+    if type(modules.Toss) ~= "table" then
+        modules.Toss = safeRequire(bundle:FindFirstChild("Toss"))
+    end
+    if type(modules.ThrowMeter) ~= "table" then
+        modules.ThrowMeter = safeRequire(bundle:FindFirstChild("ThrowMeter"))
+    end
+    if originalAutoPerfect == nil and type(modules.State) == "table" then
+        originalAutoPerfect = modules.State.autoPerfect
+    end
+    return type(modules.State) == "table" and type(modules.Toss) == "table" and type(modules.ThrowMeter) == "table"
+end
+
+local function modulesReady()
+    return type(modules.State) == "table"
+        and type(modules.Toss) == "table"
+        and type(modules.Toss.begin) == "function"
+        and type(modules.ThrowMeter) == "table"
+end
+
+local shared = ReplicatedStorage:FindFirstChild("Shared")
+if shared then
+    Config = safeRequire(shared:FindFirstChild("Config"))
+end
+
+local function loadAct()
+    if Act and Act.Parent then
+        return true
+    end
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then
+        return false
+    end
+    local remote = remotes:FindFirstChild("Act")
+    if remote and remote:IsA("RemoteEvent") then
+        Act = remote
+        return true
+    end
+    return false
+end
+
+loadModules()
+loadAct()
+
+local halfTime = 1.0858
+if type(Config) == "table" and type(Config.meterHalf) == "function" then
+    local ok, value = pcall(Config.meterHalf)
+    if ok and type(value) == "number" and value > 0 then
+        halfTime = value
+    end
+end
+
+local function applyAutoPerfect()
+    if type(modules.State) ~= "table" then
+        return
+    end
+    modules.State.autoPerfect = cfg.autoBest or originalAutoPerfect == true
+end
+
+local function fireSignal(signal)
+    if not signal then
+        return false
+    end
+    if type(firesignal) == "function" then
+        local ok = pcall(firesignal, signal)
+        if ok then
+            return true
+        end
+    end
+    if type(getconnections) == "function" then
+        local ok, connections = pcall(getconnections, signal)
+        if ok and type(connections) == "table" then
+            local fired = false
+            for _, connection in pairs(connections) do
+                local fn = connection.Function or connection.func
+                if type(fn) == "function" then
+                    fired = true
+                    pcall(fn)
+                end
+            end
+            return fired
+        end
+    end
+    return false
+end
+
+local function installThrowHook()
+    if hookInstalled or type(hookmetamethod) ~= "function" or not Act then
+        return
+    end
+    local ok, old = pcall(function()
+        return hookmetamethod(game, "__namecall")
+    end)
+    if not ok or type(old) ~= "function" then
+        return
+    end
+    oldNameCall = old
+    local okInstall = pcall(function()
+        hookmetamethod(game, "__namecall", function(self, ...)
+            if self == Act and type(getnamecallmethod) == "function" and getnamecallmethod() == "FireServer" then
+                local action = select(1, ...)
+                if action == "throw" then
+                    local args = { ... }
+                    local payload = args[2]
+                    if type(payload) == "table"
+                        and throwArmedAt > 0
+                        and (os.clock() - throwArmedAt) < 12 then
+                        throwArmedAt = 0
+                        if cfg.autoBest then
+                            payload.t = 1
+                        end
+                        local data = modules.State and modules.State.data
+                        local luckyCount = data and tonumber(data.LuckyThrows) or 0
+                        if cfg.autoLuckyTicket and luckyCount > 0 then
+                            payload.lucky = true
+                        end
+                    end
+                    return old(self, unpackArg(args))
+                end
+            end
+            return old(self, ...)
+        end)
+    end)
+    hookInstalled = okInstall
+end
+
+local function fmtShort(value)
+    local n = tonumber(value) or 0
+    if n >= 1e12 then
+        return string.format("%.2fT", n / 1e12)
+    elseif n >= 1e9 then
+        return string.format("%.2fB", n / 1e9)
+    elseif n >= 1e6 then
+        return string.format("%.2fM", n / 1e6)
+    elseif n >= 1e3 then
+        return string.format("%.1fK", n / 1e3)
+    end
+    return tostring(math.floor(n))
+end
+
+local function getLuckyCount()
+    local data = modules.State and modules.State.data
+    if type(data) == "table" then
+        return math.max(math.floor(tonumber(data.LuckyThrows) or 0), 0)
+    end
+    return 0
+end
+
+local function isBenching()
+    return localPlayer:GetAttribute("Benching") == true
+end
+
+local function sendBench(value)
+    if Act then
+        pcall(function()
+            Act:FireServer("bench", value)
+        end)
+    end
+end
+
+local function findOwnBench()
+    local map = workspace:FindFirstChild("Map")
+    local plots = map and map:FindFirstChild("Plots")
+    if not plots then
+        return nil
+    end
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plot:GetAttribute("Owner") == localPlayer.UserId then
+            local model = plot:FindFirstChild("Curl", true)
+            if model and model:IsA("Model") then
+                return model
+            end
+        end
+    end
+    return nil
+end
+
+local function placeOnBench()
+    local character = localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not root or not humanoid or humanoid.Health <= 0 then
+        return false
+    end
+    local bench = findOwnBench()
+    if not bench then
+        benchMissing = true
+        return false
+    end
+    benchMissing = false
+    local base = bench:GetPivot().Position
+    local delta = root.Position - base
+    local horizontal = math.sqrt(delta.X * delta.X + delta.Z * delta.Z)
+    if horizontal > 2.2 or delta.Y < -1 or delta.Y > 9 then
+        root.CFrame = CFrame.new(base + Vector3.new(0, 3, 0))
+        root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+        root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+    end
+    return true
+end
+
+local function canAutoTossNow()
+    if not cfg.autoToss or not modulesReady() or not Act then
+        return false
+    end
+    if isBenching() then
+        return false
+    end
+    if modules.State.autoSession or modules.State.run ~= nil then
+        return false
+    end
+    local ok, result = pcall(modules.Toss.canStart)
+    return ok and result == true
+end
+
+task.spawn(function()
+    while alive do
+        if cfg.autoToss and isBenching() and (os.clock() - lastUnbenchAt) > 1 then
+            lastUnbenchAt = os.clock()
+            sendBench(false)
+        end
+        if cfg.autoToss and modulesReady() and Act then
+            if canAutoTossNow() then
+                throwArmedAt = os.clock()
+                local ok, started = pcall(modules.Toss.begin, false)
+                if ok and started then
+                    local run = modules.State.run
+                    if not cfg.autoBest and run and type(modules.ThrowMeter.stopNow) == "function" then
+                        local delay = 0.58 + math.random() * 0.38
+                        task.delay(delay, function()
+                            if alive and modules.State.run == run then
+                                pcall(modules.ThrowMeter.stopNow)
+                            end
+                        end)
+                    end
+                    local beginTime = os.clock()
+                    while alive and modules.State.run ~= nil and (os.clock() - beginTime) < 28 do
+                        task.wait(0.12)
+                    end
+                    throwArmedAt = 0
+                    task.wait(0.2 + math.random() * 0.25)
+                else
+                    throwArmedAt = 0
+                    task.wait(0.35)
+                end
+            else
+                task.wait(0.22)
+            end
+        else
+            task.wait(0.3)
+        end
+    end
+end)
+
+local nextRawThrowAt = 0
+task.spawn(function()
+    while alive do
+        if cfg.autoToss and Act and not modulesReady() then
+            local now = os.clock()
+            local stateFree = true
+            if type(modules.State) == "table" then
+                if modules.State.run ~= nil or modules.State.autoSession or modules.State.menuOpen or modules.State.hatching then
+                    stateFree = false
+                end
+            end
+            if now >= nextRawThrowAt
+                and stateFree
+                and localPlayer:GetAttribute("Tossing") ~= true
+                and localPlayer:GetAttribute("Benching") ~= true
+                and localPlayer:GetAttribute("AutoTossing") ~= true then
+                local character = localPlayer.Character
+                local root = character and character:FindFirstChild("HumanoidRootPart")
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                if root and humanoid and humanoid.Health > 0 then
+                    nextRawThrowAt = now + 6.7
+                    local camera = workspace.CurrentCamera
+                    local look = camera and camera.CFrame.LookVector or root.CFrame.LookVector
+                    local direction = Vector3.new(look.X, 0, look.Z)
+                    if direction.Magnitude < 0.01 then
+                        direction = Vector3.new(0, 0, -1)
+                    else
+                        direction = direction.Unit
+                    end
+                    pcall(function()
+                        Act:FireServer("start", CFrame.lookAt(root.Position, root.Position + direction))
+                    end)
+                    task.wait(halfTime)
+                    if alive and cfg.autoToss then
+                        pcall(function()
+                            Act:FireServer("throw", {
+                                t = cfg.autoBest and 1 or 0.75,
+                                lucky = false,
+                                frame = 0.0166,
+                                oc = false,
+                            })
+                        end)
+                        task.wait(5.75)
+                    end
+                end
+            end
+            task.wait(0.25)
+        else
+            task.wait(0.4)
+        end
+    end
+end)
+
+local function signalConnectionCount(signal)
+    if not signal or type(getconnections) ~= "function" then
+        return nil
+    end
+    local ok, list = pcall(getconnections, signal)
+    if ok and type(list) == "table" then
+        local count = 0
+        for _ in pairs(list) do
+            count = count + 1
+        end
+        return count
+    end
+    return nil
+end
+
+local function invokeGuiButton(button)
+    if type(getconnections) ~= "function" then
+        return fireSignal(button.MouseButton1Down)
+    end
+    local activatedCount = signalConnectionCount(button.Activated)
+    if activatedCount and activatedCount > 0 then
+        return fireSignal(button.Activated)
+    end
+    local clickCount = signalConnectionCount(button.MouseButton1Click)
+    if clickCount and clickCount > 0 then
+        return fireSignal(button.MouseButton1Click)
+    end
+    local downCount = signalConnectionCount(button.MouseButton1Down)
+    if downCount and downCount > 0 then
+        return fireSignal(button.MouseButton1Down)
+    end
+    return false
+end
+
+local function isGuiVisibleChain(obj)
+    local cur = obj
+    while cur do
+        if cur:IsA("ScreenGui") then
+            return cur.Enabled == true
+        end
+        if cur:IsA("GuiObject") and cur.Visible == false then
+            return false
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function getScreenGuiName(obj)
+    local cur = obj
+    while cur do
+        if cur:IsA("ScreenGui") then
+            return string.upper(tostring(cur.Name))
+        end
+        cur = cur.Parent
+    end
+    return ""
+end
+
+local function tryClickBubble(button, cooldown)
+    if not button or not button:IsA("GuiButton") then
+        return false
+    end
+    local now = os.clock()
+    local last = bubbleClickAt[button]
+    if last and (now - last) < cooldown then
+        return false
+    end
+    if not isGuiVisibleChain(button) then
+        return false
+    end
+    local size = button.AbsoluteSize
+    if size and (size.X < 8 or size.Y < 8) then
+        return false
+    end
+    local clicked = invokeGuiButton(button)
+    if clicked then
+        bubbleClickAt[button] = now
+    end
+    return clicked
+end
+
+local function containsAny(text, list)
+    for _, token in ipairs(list) do
+        if string.find(text, token, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function clickPresentBubbles()
+    local playerGui = localPlayer:FindFirstChild("PlayerGui")
+    local screen = playerGui and playerGui:FindFirstChild("TossPresents")
+    if not screen or not screen:IsA("ScreenGui") or not screen.Enabled then
+        return 0
+    end
+    local clicked = 0
+    for _, child in ipairs(screen:GetChildren()) do
+        if child:IsA("Frame")
+            and child.Visible
+            and string.match(child.Name, "^Present%d+$") then
+            local button = child:FindFirstChild("Button")
+            if button and button:IsA("GuiButton") and tryClickBubble(button, 0.18) then
+                clicked = clicked + 1
+            end
+        end
+    end
+    return clicked
+end
+
+local luckTextTokens = { "LUCK", "LUCKY", "幸运" }
+local badBubbleTextTokens = {
+    "STRENGTH", "LIFT", "力量", "CASH", "ROBUX", "R$",
+    "BUY", "PASS", "SHOP", "ADMIN", "PRICE",
+}
+local skippedLuckScreens = {
+    "CURL", "ADBOOST", "SHOP", "MENU", "PASS", "SETTINGS",
+    "TRADE", "ADMIN", "EGGASSISTANT", "OFFER", "PRICE",
+}
+
+local function collectButtonText(button)
+    local parts = {}
+    if button:IsA("TextButton") then
+        parts[#parts + 1] = tostring(button.Text or "")
+    end
+    local descendants = button:GetDescendants()
+    for _, item in ipairs(descendants) do
+        if item:IsA("TextLabel") or item:IsA("TextButton") then
+            parts[#parts + 1] = tostring(item.Text or "")
+        end
+    end
+    return string.upper(table.concat(parts, " "))
+end
+
+local function collectPathNames(button)
+    local parts = {}
+    local cur = button
+    local depth = 0
+    while cur and depth < 5 do
+        parts[#parts + 1] = tostring(cur.Name or "")
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    return string.upper(table.concat(parts, " "))
+end
+
+local function isX2(text)
+    local compact = string.gsub(text, "%s+", "")
+    return string.find(compact, "×2", 1, true) ~= nil
+        or string.find(compact, "X2", 1, true) ~= nil
+        or string.find(compact, "2X", 1, true) ~= nil
+        or string.find(compact, "2×", 1, true) ~= nil
+end
+
+local function matchesX2LuckBubble(button, allowAnonymous)
+    local text = collectButtonText(button)
+    if not isX2(text) then
+        return false
+    end
+    if containsAny(text, badBubbleTextTokens) then
+        return false
+    end
+    if containsAny(text, luckTextTokens) then
+        return true
+    end
+    local path = collectPathNames(button)
+    if containsAny(path, luckTextTokens) then
+        return true
+    end
+    if allowAnonymous then
+        local compact = string.gsub(text, "%s+", "")
+        return compact == "×2"
+            or compact == "X2"
+            or compact == "2X"
+            or compact == "2×"
+    end
+    return false
+end
+
+local function scanX2LuckBubbles(full, allowAnonymous)
+    local playerGui = localPlayer:FindFirstChild("PlayerGui")
+    if not playerGui then
+        return 0
+    end
+    local clicked = 0
+    for _, obj in ipairs(playerGui:GetChildren()) do
+        if obj:IsA("ScreenGui") and obj.Enabled then
+            local screenName = string.upper(tostring(obj.Name))
+            local skipped = containsAny(screenName, skippedLuckScreens)
+            if not skipped then
+                local focused = string.find(screenName, "LUCK", 1, true) ~= nil
+                    or string.find(screenName, "BUBBLE", 1, true) ~= nil
+                if full or focused then
+                    for _, item in ipairs(obj:GetDescendants()) do
+                        if item:IsA("GuiButton")
+                            and isGuiVisibleChain(item)
+                            and matchesX2LuckBubble(item, allowAnonymous) then
+                            if tryClickBubble(item, 0.3) then
+                                clicked = clicked + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return clicked
+end
+
+local function tossIsActive()
+    local active = false
+    if type(modules.State) == "table" then
+        if modules.State.run ~= nil then
+            active = true
+        elseif type(modules.State.tossing) == "function" then
+            local ok, result = pcall(modules.State.tossing)
+            active = ok and result == true
+        end
+    end
+    if not active then
+        active = localPlayer:GetAttribute("Tossing") == true
+            or localPlayer:GetAttribute("AutoTossing") == true
+    end
+    if active then
+        lastTossActiveAt = os.clock()
+    end
+    return active
+end
+
+task.spawn(function()
+    while alive do
+        task.wait(0.08)
+        if cfg.autoLucky and not isBenching() then
+            local active = tossIsActive()
+            local allowAnonymous = active or (os.clock() - lastTossActiveAt) < 3
+            clickPresentBubbles()
+            scanX2LuckBubbles(false, allowAnonymous)
+            if (os.clock() - lastX2LuckScanAt) >= 0.42 then
+                lastX2LuckScanAt = os.clock()
+                scanX2LuckBubbles(true, allowAnonymous)
+            end
+        end
+    end
+end)
+
+local function processLuckyTicket()
+    if not cfg.autoLuckyTicket then
+        return
+    end
+    if type(modules.State) ~= "table"
+        or type(modules.ThrowMeter) ~= "table"
+        or type(modules.ThrowMeter.isOpen) ~= "function" then
+        return
+    end
+    local run = modules.State.run
+    local openOk, isOpen = pcall(modules.ThrowMeter.isOpen)
+    if not run or run.state ~= "meter" or not openOk or not isOpen or getLuckyCount() <= 0 then
+        return
+    end
+    if ticketSeenRun ~= run then
+        ticketSeenRun = run
+        local seenAt = os.clock()
+        ticketPressAt = seenAt + 0.12 + math.random() * 0.22
+        ticketStopAt = seenAt + 1.02 + math.random() * 0.04
+    end
+    if ticketRun == run or os.clock() < ticketPressAt then
+        return
+    end
+    local playerGui = localPlayer:FindFirstChild("PlayerGui")
+    local gui = playerGui and playerGui:FindFirstChild("TossSuperToss")
+    if not gui then
+        return
+    end
+    local hit = gui:FindFirstChild("HitArea", true)
+    local price = gui:FindFirstChild("PriceLabel", true)
+    local text = price and price:IsA("TextLabel") and tostring(price.Text) or ""
+    local count = tonumber(string.match(text, "(%d+)"))
+    if not hit
+        or not hit:IsA("TextButton")
+        or not count
+        or count <= 0
+        or not string.find(text, "LEFT", 1, true) then
+        return
+    end
+    if not fireSignal(hit.Activated) then
+        return
+    end
+    ticketRun = run
+    local stopDelay = ticketStopAt - os.clock()
+    if stopDelay < 0.05 then
+        stopDelay = 0.05
+    end
+    task.delay(stopDelay, function()
+        if alive and modules.State.run == run and type(modules.ThrowMeter.stopNow) == "function" then
+            pcall(modules.ThrowMeter.stopNow)
+        end
+    end)
+end
+
+task.spawn(function()
+    while alive do
+        task.wait(0.05)
+        processLuckyTicket()
+    end
+end)
+
+local nextBenchTry = 0
+task.spawn(function()
+    while alive do
+        task.wait(0.35)
+        if cfg.autoBench and Act then
+            local tossing = isBenching() or localPlayer:GetAttribute("Tossing") == true
+            if modules.State and (modules.State.run ~= nil or modules.State.autoSession) then
+                tossing = true
+            end
+            if not tossing and os.clock() >= nextBenchTry then
+                nextBenchTry = os.clock() + 2.2
+                if placeOnBench() then
+                    task.wait(0.28)
+                    if cfg.autoBench and not isBenching() and alive then
+                        sendBench(true)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+local function tryClickAdBoost()
+    if not cfg.autoBoost or not isBenching() or (os.clock() - lastAdClickAt) < 4 then
+        return
+    end
+    local rechargeEnd = tonumber(localPlayer:GetAttribute("AdLiftEnd")) or 0
+    if workspace:GetServerTimeNow() < rechargeEnd then
+        return
+    end
+    local playerGui = localPlayer:FindFirstChild("PlayerGui")
+    local adGui = playerGui and playerGui:FindFirstChild("TossAdBoost")
+    if not adGui or not adGui.Enabled then
+        return
+    end
+    local spot = adGui:FindFirstChild("Spot")
+    if not spot or not spot.Visible then
+        return
+    end
+    local watch = adGui:FindFirstChild("Watch", true)
+    if watch and watch:IsA("TextButton") and watch.Visible then
+        lastAdClickAt = os.clock()
+        fireSignal(watch.Activated)
+    end
+end
+
+task.spawn(function()
+    while alive do
+        task.wait(0.05)
+        if cfg.autoBoost and Act then
+            if isBenching() then
+                local id = tonumber(localPlayer:GetAttribute("CurlBubble")) or 0
+                if id > 0 then
+                    if id ~= lastBubbleId then
+                        lastBubbleId = id
+                        local captured = id
+                        task.delay(0.14 + math.random() * 0.2, function()
+                            if alive
+                                and cfg.autoBoost
+                                and isBenching()
+                                and tonumber(localPlayer:GetAttribute("CurlBubble")) == captured then
+                                pcall(function()
+                                    Act:FireServer("curlBoost", captured)
+                                end)
+                            end
+                        end)
+                    end
+                else
+                    lastBubbleId = 0
+                end
+                tryClickAdBoost()
+            else
+                lastBubbleId = 0
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    local waited = 0
+    while alive and not Act and waited < 60 do
+        task.wait(1)
+        waited = waited + 1
+        loadAct()
+    end
+    while alive do
+        if not Act then
+            loadAct()
+        end
+        if not modulesReady() then
+            loadModules()
+        end
+        if Act and not hookInstalled then
+            installThrowHook()
+        end
+        applyAutoPerfect()
+        if modulesReady() and Act then
+            break
+        end
+        task.wait(2)
+    end
+end)
+
+local function newInstance(className, props)
+    local inst = Instance.new(className)
+    if props then
+        for key, value in pairs(props) do
+            if key ~= "Parent" then
+                inst[key] = value
+            end
+        end
+        if props.Parent then
+            inst.Parent = props.Parent
+        end
+    end
+    return inst
+end
+
+local function pickGuiParent()
+    if type(gethui) == "function" then
+        local ok, result = pcall(gethui)
+        if ok and result then
+            return result
+        end
+    end
+    local ok, core = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and core then
+        return core
+    end
+    return localPlayer:WaitForChild("PlayerGui")
+end
+
+local colors = {
+    bg = Color3.fromRGB(20, 22, 30),
+    panel = Color3.fromRGB(30, 33, 46),
+    row = Color3.fromRGB(38, 43, 59),
+    rowOn = Color3.fromRGB(45, 58, 78),
+    line = Color3.fromRGB(58, 64, 88),
+    text = Color3.fromRGB(244, 246, 255),
+    muted = Color3.fromRGB(156, 164, 186),
+    green = Color3.fromRGB(54, 211, 120),
+    blue = Color3.fromRGB(78, 150, 255),
+    orange = Color3.fromRGB(255, 166, 56),
+    red = Color3.fromRGB(245, 82, 104),
+    off = Color3.fromRGB(71, 78, 100),
+}
+
+local guiParent = pickGuiParent()
+local previousGui = guiParent:FindFirstChild("TossEggAssistant")
+if previousGui then
+    previousGui:Destroy()
+end
+local gui = newInstance("ScreenGui", {
+    Name = "TossEggAssistant",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 100000,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    Parent = guiParent,
+})
+
+local main = newInstance("Frame", {
+    Name = "Main",
+    Size = UDim2.fromOffset(312, 414),
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    BackgroundColor3 = colors.bg,
+    BorderSizePixel = 0,
+    Parent = gui,
+})
+newInstance("UICorner", {
+    CornerRadius = UDim.new(0, 14),
+    Parent = main,
+})
+newInstance("UIStroke", {
+    Color = colors.line,
+    Thickness = 1,
+    Transparency = 0.15,
+    Parent = main,
+})
+local uiScale = newInstance("UIScale", {
+    Scale = 1,
+    Parent = main,
+})
+
+local header = newInstance("Frame", {
+    Name = "Header",
+    Size = UDim2.new(1, 0, 0, 46),
+    BackgroundTransparency = 1,
+    Active = true,
+    Parent = main,
+})
+local badge = newInstance("Frame", {
+    Name = "Badge",
+    Size = UDim2.fromOffset(30, 30),
+    Position = UDim2.fromOffset(12, 8),
+    BackgroundColor3 = colors.blue,
+    BorderSizePixel = 0,
+    Parent = header,
+})
+newInstance("UICorner", {
+    CornerRadius = UDim.new(0, 9),
+    Parent = badge,
+})
+newInstance("TextLabel", {
+    Name = "BadgeText",
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Text = "乐",
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    TextColor3 = colors.text,
+    Parent = badge,
+})
+newInstance("TextLabel", {
+    Name = "Title",
+    Text = "将鸡蛋扔进太空",
+    Position = UDim2.fromOffset(50, 5),
+    Size = UDim2.fromOffset(190, 22),
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamBold,
+    TextSize = 17,
+    TextColor3 = colors.text,
+    Parent = header,
+})
+newInstance("TextLabel", {
+    Name = "Subtitle",
+    Text = "by 程子乐-3277202938",
+    Position = UDim2.fromOffset(51, 26),
+    Size = UDim2.fromOffset(190, 16),
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.Gotham,
+    TextSize = 10,
+    TextColor3 = colors.muted,
+    Parent = header,
+})
+
+local minimizeButton = newInstance("TextButton", {
+    Name = "Shrink",
+    Text = "缩小",
+    Size = UDim2.fromOffset(44, 28),
+    Position = UDim2.new(1, -54, 0, 9),
+    BackgroundColor3 = colors.row,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = colors.text,
+    Parent = header,
+})
+newInstance("UICorner", {
+    CornerRadius = UDim.new(0, 8),
+    Parent = minimizeButton,
+})
+
+local function connectDrag()
+    header.InputBegan:Connect(function(input)
+        local inputType = input.UserInputType
+        if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+        end
+    end)
+    header.InputEnded:Connect(function(input)
+        local inputType = input.UserInputType
+        if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        local inputType = input.UserInputType
+        if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then
+            return
+        end
+        local inputType = input.UserInputType
+        if inputType ~= Enum.UserInputType.MouseMovement and inputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPos.X.Scale,
+            startPos.X.Offset + delta.X,
+            startPos.Y.Scale,
+            startPos.Y.Offset + delta.Y
+        )
+    end)
+end
+connectDrag()
+
+local rowDefs = {
+    {
+        key = "autoToss",
+        title = "自动投掷蛋",
+        desc = "auto throw egg",
+        onColor = colors.blue,
+    },
+    {
+        key = "autoBest",
+        title = "自动最佳投掷",
+        desc = "auto optimal throw",
+        onColor = colors.green,
+    },
+    {
+        key = "autoLucky",
+        title = "自动点击×2幸运",
+        desc = "auto luckyx2",
+        onColor = colors.green,
+    },
+    {
+        key = "autoLuckyTicket",
+        title = "自动使用幸运券",
+        desc = "auto lucky coupon",
+        onColor = colors.green,
+    },
+    {
+        key = "autoBench",
+        title = "自动锻炼力量",
+        desc = "auto farm",
+        onColor = colors.orange,
+    },
+    {
+        key = "autoBoost",
+        title = "自动点击×2力量",
+        desc = "auto strengthx2",
+        onColor = colors.green,
+    },
+    {
+        key = "autoAfk",
+        title = "反挂机",
+        desc = "prevent idle kick",
+        onColor = colors.green,
+    },
+}
+
+local rows = {}
+local toggleFeature
+local function createRow(def, index)
+    local y = 48 + (index - 1) * 40
+    local row = newInstance("TextButton", {
+        Name = "Row_" .. def.key,
+        Text = "",
+        AutoButtonColor = false,
+        Size = UDim2.new(1, -20, 0, 38),
+        Position = UDim2.fromOffset(10, y),
+        BackgroundColor3 = colors.row,
+        BorderSizePixel = 0,
+        Parent = main,
+    })
+    newInstance("UICorner", {
+        CornerRadius = UDim.new(0, 10),
+        Parent = row,
+    })
+    newInstance("TextLabel", {
+        Name = "Title",
+        Text = def.title,
+        Position = UDim2.fromOffset(12, 2),
+        Size = UDim2.fromOffset(190, 18),
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = colors.text,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Parent = row,
+    })
+    newInstance("TextLabel", {
+        Name = "Desc",
+        Text = def.desc,
+        Position = UDim2.fromOffset(12, 19),
+        Size = UDim2.fromOffset(208, 14),
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = colors.muted,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Parent = row,
+    })
+    local switch = newInstance("Frame", {
+        Name = "Switch",
+        Size = UDim2.fromOffset(40, 22),
+        Position = UDim2.new(1, -12, 0.5, 0),
+        AnchorPoint = Vector2.new(1, 0.5),
+        BackgroundColor3 = colors.off,
+        BorderSizePixel = 0,
+        Parent = row,
+    })
+    newInstance("UICorner", {
+        CornerRadius = UDim.new(1, 0),
+        Parent = switch,
+    })
+    local knob = newInstance("Frame", {
+        Name = "Knob",
+        Size = UDim2.fromOffset(16, 16),
+        Position = UDim2.fromOffset(3, 3),
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        BorderSizePixel = 0,
+        Parent = switch,
+    })
+    newInstance("UICorner", {
+        CornerRadius = UDim.new(1, 0),
+        Parent = knob,
+    })
+    rows[def.key] = {
+        row = row,
+        switch = switch,
+        knob = knob,
+        def = def,
+    }
+    row.Activated:Connect(function()
+        toggleFeature(def.key, not cfg[def.key])
+    end)
+end
+
+local function paintRow(key)
+    local ref = rows[key]
+    if not ref then
+        return
+    end
+    local value = cfg[key] == true
+    local knobX = 3
+    if value then
+        knobX = 21
+    end
+    ref.knob.Position = UDim2.fromOffset(knobX, 3)
+    ref.switch.BackgroundColor3 = value and ref.def.onColor or colors.off
+    ref.row.BackgroundColor3 = value and colors.rowOn or colors.row
+end
+
+local function paintAllRows()
+    for key in pairs(rows) do
+        paintRow(key)
+    end
+end
+
+toggleFeature = function(key, value)
+    if key == "autoToss" and value then
+        if cfg.autoBench then
+            cfg.autoBench = false
+            paintRow("autoBench")
+            if isBenching() then
+                sendBench(false)
+            end
+        end
+        if cfg.autoBest ~= true then
+            cfg.autoBest = true
+            paintRow("autoBest")
+        end
+    elseif key == "autoBench" and value then
+        if cfg.autoToss then
+            cfg.autoToss = false
+            throwArmedAt = 0
+            paintRow("autoToss")
+        end
+    end
+    cfg[key] = value
+    paintRow(key)
+    applyAutoPerfect()
+    if key == "autoBench" and not value and isBenching() then
+        sendBench(false)
+    end
+    if key == "autoToss" and not value then
+        throwArmedAt = 0
+    end
+end
+
+for index, def in ipairs(rowDefs) do
+    createRow(def, index)
+end
+paintAllRows()
+applyAutoPerfect()
+
+local statusFrame = newInstance("Frame", {
+    Name = "StatusFrame",
+    Size = UDim2.new(1, -20, 0, 36),
+    Position = UDim2.fromOffset(10, 331),
+    BackgroundColor3 = colors.panel,
+    BorderSizePixel = 0,
+    Parent = main,
+})
+newInstance("UICorner", {
+    CornerRadius = UDim.new(0, 9),
+    Parent = statusFrame,
+})
+local statusLabel = newInstance("TextLabel", {
+    Name = "Status",
+    Text = "状态: 待机",
+    Position = UDim2.fromOffset(10, 2),
+    Size = UDim2.new(1, -20, 0, 16),
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = colors.text,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    Parent = statusFrame,
+})
+local infoLabel = newInstance("TextLabel", {
+    Name = "Info",
+    Text = "模块: 未连接 | 幸运券: 无 | 力量: 无",
+    Position = UDim2.fromOffset(10, 18),
+    Size = UDim2.new(1, -20, 0, 15),
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.Gotham,
+    TextSize = 10,
+    TextColor3 = colors.muted,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    Parent = statusFrame,
+})
+
+local stopButton = newInstance("TextButton", {
+    Name = "StopAll",
+    Text = "停止全部",
+    AutoButtonColor = false,
+    Size = UDim2.new(1, -20, 0, 34),
+    Position = UDim2.fromOffset(10, 372),
+    BackgroundColor3 = colors.red,
+    BorderSizePixel = 0,
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextColor3 = colors.text,
+    Parent = main,
+})
+newInstance("UICorner", {
+    CornerRadius = UDim.new(0, 10),
+    Parent = stopButton,
+})
+
+local function stopAll()
+    cfg.autoToss = false
+    cfg.autoBest = false
+    cfg.autoLucky = false
+    cfg.autoBench = false
+    cfg.autoBoost = false
+    cfg.autoLuckyTicket = false
+    cfg.autoAfk = false
+    throwArmedAt = 0
+    ticketRun = nil
+    ticketSeenRun = nil
+    lastAdClickAt = 0
+    bubbleClickAt = setmetatable({}, { __mode = "k" })
+    if isBenching() then
+        sendBench(false)
+    end
+    paintAllRows()
+    applyAutoPerfect()
+end
+stopButton.Activated:Connect(stopAll)
+
+local float = newInstance("TextButton", {
+    Name = "Expand",
+    Text = "打开",
+    Visible = false,
+    Size = UDim2.fromOffset(54, 54),
+    Position = UDim2.fromOffset(12, 72),
+    BackgroundColor3 = colors.blue,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    ZIndex = 50,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = colors.text,
+    Parent = gui,
+})
+newInstance("UICorner", {
+    CornerRadius = UDim.new(1, 0),
+    Parent = float,
+})
+newInstance("UIStroke", {
+    Color = colors.line,
+    Thickness = 2,
+    Parent = float,
+})
+
+local function minimize()
+    main.Visible = false
+    float.Visible = true
+end
+
+minimizeButton.Activated:Connect(minimize)
+
+float.InputBegan:Connect(function(input)
+    local inputType = input.UserInputType
+    if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
+        floatDragging = true
+        floatMoved = false
+        floatDragStart = input.Position
+        floatStartPos = float.Position
+    end
+end)
+
+float.InputEnded:Connect(function(input)
+    local inputType = input.UserInputType
+    if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
+        if floatMoved then
+            floatSuppressClickUntil = os.clock() + 0.35
+        end
+        floatDragging = false
+        floatMoved = false
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    local inputType = input.UserInputType
+    if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
+        if floatDragging and floatMoved then
+            floatSuppressClickUntil = os.clock() + 0.35
+        end
+        floatDragging = false
+        floatMoved = false
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not floatDragging then
+        return
+    end
+    local inputType = input.UserInputType
+    if inputType ~= Enum.UserInputType.MouseMovement and inputType ~= Enum.UserInputType.Touch then
+        return
+    end
+    local delta = input.Position - floatDragStart
+    if (math.abs(delta.X) + math.abs(delta.Y)) > 8 then
+        floatMoved = true
+        floatSuppressClickUntil = os.clock() + 0.35
+    end
+    if floatMoved then
+        float.Position = UDim2.new(
+            floatStartPos.X.Scale,
+            floatStartPos.X.Offset + delta.X,
+            floatStartPos.Y.Scale,
+            floatStartPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+float.Activated:Connect(function()
+    if os.clock() < floatSuppressClickUntil then
+        return
+    end
+    main.Visible = true
+    float.Visible = false
+end)
+
+local function clampNumber(value, low, high)
+    if low > high then
+        return (low + high) / 2
+    end
+    if value < low then
+        return low
+    end
+    if value > high then
+        return high
+    end
+    return value
+end
+
+local function fitGui()
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize or Vector2.new(800, 360)
+    local scaleX = math.max(viewport.X - 16, 1) / 312
+    local scaleY = math.max(viewport.Y - 16, 1) / 414
+    local scale = math.min(scaleX, scaleY)
+    if scale > 1.7 then
+        scale = 1.7
+    elseif scale < 0.6 then
+        scale = 0.6
+    end
+    uiScale.Scale = scale
+    if not dragging then
+        local width = 312 * scale
+        local height = 414 * scale
+        local centerX = main.Position.X.Scale * viewport.X + main.Position.X.Offset
+        local centerY = main.Position.Y.Scale * viewport.Y + main.Position.Y.Offset
+        centerX = clampNumber(centerX, width / 2 + 4, viewport.X - width / 2 - 4)
+        centerY = clampNumber(centerY, height / 2 + 4, viewport.Y - height / 2 - 4)
+        main.Position = UDim2.fromOffset(centerX, centerY)
+    end
+    if not floatDragging then
+        local floatWidth = float.Size.X.Offset
+        local floatHeight = float.Size.Y.Offset
+        local x = float.Position.X.Scale * viewport.X + float.Position.X.Offset
+        local y = float.Position.Y.Scale * viewport.Y + float.Position.Y.Offset
+        x = clampNumber(x, 4, viewport.X - floatWidth - 4)
+        y = clampNumber(y, 4, viewport.Y - floatHeight - 4)
+        float.Position = UDim2.fromOffset(x, y)
+    end
+end
+fitGui()
+
+local function statusText()
+    if cfg.autoToss then
+        local parts = { "投掷中" }
+        if cfg.autoBest then
+            parts[#parts + 1] = "完美"
+        end
+        if cfg.autoLucky then
+            parts[#parts + 1] = "×2幸运"
+        end
+        return "状态: " .. table.concat(parts, " · ")
+    elseif cfg.autoBench then
+        local parts = { "锻炼中" }
+        if cfg.autoBoost then
+            parts[#parts + 1] = "×2自动"
+        end
+        return "状态: " .. table.concat(parts, " · ")
+    elseif cfg.autoBest then
+        if cfg.autoAfk then
+            return "状态: 最佳投掷待机 · 反挂机"
+        end
+        return "状态: 最佳投掷待机"
+    end
+    if cfg.autoAfk then
+        return "状态: 待机 · 反挂机"
+    end
+    return "状态: 待机"
+end
+
+local function infoText()
+    local link = "回退"
+    if modulesReady() and Act then
+        link = "已连接"
+    elseif not Act then
+        link = "等待事件"
+    end
+    local lucky = "无"
+    if type(modules.State) == "table" and type(modules.State.data) == "table" then
+        lucky = tostring(getLuckyCount())
+    end
+    local strengthAttr = localPlayer:GetAttribute("Strength")
+    local strength = "无"
+    if strengthAttr ~= nil then
+        strength = fmtShort(strengthAttr)
+    end
+    local suffix = ""
+    if benchMissing and cfg.autoBench then
+        suffix = " | 未找到训练垫"
+    end
+    if (not antiIdleAvailable) and cfg.autoAfk then
+        suffix = suffix .. " | 反挂机不可用"
+    end
+    return "模块:" .. link .. " | 幸运券:" .. lucky .. " | 力量:" .. strength .. suffix
+end
+
+task.spawn(function()
+    while alive do
+        fitGui()
+        if gui.Parent then
+            local s = statusText()
+            if statusLabel.Text ~= s then
+                statusLabel.Text = s
+            end
+            local i = infoText()
+            if infoLabel.Text ~= i then
+                infoLabel.Text = i
+            end
+        end
+        task.wait(0.25)
+    end
+end)
+
+local function destroy()
+    if not alive then
+        return
+    end
+    alive = false
+    cfg.autoToss = false
+    cfg.autoBench = false
+    cfg.autoLucky = false
+    cfg.autoBoost = false
+    cfg.autoLuckyTicket = false
+    cfg.autoAfk = false
+    if isBenching() then
+        sendBench(false)
+    end
+    if type(modules.State) == "table" then
+        modules.State.autoPerfect = originalAutoPerfect
+    end
+    if hookInstalled and type(oldNameCall) == "function" and type(hookmetamethod) == "function" then
+        pcall(function()
+            hookmetamethod(game, "__namecall", oldNameCall)
+        end)
+    end
+    if gui then
+        pcall(function()
+            gui:Destroy()
+        end)
+    end
+    if type(getgenv) == "function" then
+        if getgenv().TossEggAssistant == api then
+            getgenv().TossEggAssistant = nil
+        end
+    end
+end
+
+api.destroy = destroy
+api.config = cfg
+api.modules = modules
+api.set = toggleFeature
+
+if type(getgenv) == "function" then
+    getgenv().TossEggAssistant = api
+end
+
+print("[投蛋助手] 已加载，模块状态: " .. (modulesReady() and "已连接" or "回退模式"))
